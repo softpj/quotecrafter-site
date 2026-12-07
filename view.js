@@ -1,4 +1,4 @@
-import {readFragment, rebuildScope, packStrokes, approvalFragment, leadFragment, requestId, sha256Hex, money, taxParts} from './view-core.js';
+import {readFragment, rebuildScope, packStrokes, approvalFragment, leadFragment, requestId, sha256Hex, money, taxParts, offerContract, optionalSelections, selectedOffer, lineAmounts, monthlyPaymentCents, financingNote} from './view-core.js';
 
 const app = document.getElementById('app');
 const colors = ['#AE3D28', '#173E37', '#243E65'];
@@ -77,56 +77,95 @@ function renderEstimate(d) {
   const c = d.common, det = c.details || {}, title = (d.proposal ? L('Proposal ', 'Proposition ') : L('Estimate ', 'Soumission ')) + d.ref;
   document.title = title + ' · ' + d.seller.name;
   let chosen = d.offers.length === 1 ? d.offers[0] : (d.offers.find(o => o.id === d.recommended) || null);
+  const selections = new Map(d.offers.map(offer => [offer.id, optionalSelections(offer)]));
+  const packageAmounts = new Map();
+  let offerError = '', choiceRevision = 0, approvalPrepared = false, approvalForm = [];
   const expired = det.validUntil && det.validUntil < today();
   const offerArea = el('div'), approveArea = el('div', {class: 'card'});
+  const monthly = total => d.financing ? L('or about ', 'ou environ ') + money(monthlyPaymentCents(total, d.financing.apr, d.financing.months), c.currency, FR) + L('/month*', '/mois*') : '';
+  const currentOffer = () => selectedOffer(chosen, selections.get(chosen.id));
+  function clearSignature() {
+    choiceRevision++;
+    if (approvalPrepared) { put(approveArea, ...approvalForm); approveArea.classList.remove('ok'); approvalPrepared = false; }
+    consent.checked = false; pad.clear();
+  }
 
   function showOffer() {
     offerArea.replaceChildren();
+    offerError = '';
     if (!chosen) { offerArea.append(el('p', {class: 'muted'}, L('Choose a package to see its details.', 'Choisissez une option pour en voir les détails.'))); return; }
-    const t = chosen.totals, rows = [[L('Subtotal', 'Sous-total'), money(t.subtotal, c.currency, FR)], ...taxRows(chosen.tax, t.tax, det.taxLocation, c.currency), [L('Total', 'Total'), money(t.total, c.currency, FR), true]];
+    let selected;
+    try { selected = currentOffer(); } catch (e) { offerError = e.message; }
+    const additions = chosen.items?.flatMap((item, index) => {
+      if (!item.optional) return [];
+      const amount = lineAmounts(item, chosen.tax), input = el('input', {type: 'checkbox', checked: selections.get(chosen.id).includes(index)});
+      input.addEventListener('change', () => {
+        const next = new Set(selections.get(chosen.id));
+        if (input.checked) next.add(index); else next.delete(index);
+        selections.set(chosen.id, [...next].sort((a, b) => a - b));
+        clearSignature(); showOffer(); update();
+      });
+      return [el('label', {class: 'check addon'}, input, el('span', {}, el('strong', {}, item.description), el('span', {class: 'muted'}, L(' · ', ' · ') + money(amount.net + amount.tax, c.currency, FR) + L(' including tax', ' taxes comprises'))))];
+    }) || [];
+    const t = selected?.totals, rows = t ? [[L('Subtotal', 'Sous-total'), money(t.subtotal, c.currency, FR)], ...taxRows(chosen.tax, t.tax, det.taxLocation, c.currency), [L('Total', 'Total'), money(t.total, c.currency, FR), true]] : [];
+    const amountNodes = packageAmounts.get(chosen.id);
+    if (amountNodes && t) { amountNodes.price.textContent = money(t.total, c.currency, FR); if (amountNodes.monthly) amountNodes.monthly.textContent = monthly(t.total); }
     offerArea.append(el('div', {class: 'card'}, chosen.package ? el('h2', {}, chosen.package.name) : el('h2', {}, L('Price', 'Prix')), chosen.package?.description ? el('p', {class: 'pre muted'}, chosen.package.description) : null,
-      linesTable(chosen.lines, c.currency), totalsBlock(rows),
-      chosen.deposit ? el('p', {}, el('strong', {}, L('Deposit on approval: ', 'Acompte à l’approbation : ') + money(chosen.deposit.cents, c.currency, FR))) : null));
+      linesTable(chosen.items ? chosen.items.filter(item => !item.optional) : chosen.lines, c.currency),
+      additions.length ? el('div', {class: 'addons'}, el('h3', {}, L('Optional additions', 'Ajouts facultatifs')), el('p', {class: 'muted'}, L('Choose the additions you want. The total and deposit update before you sign.', 'Choisissez les ajouts souhaités. Le total et l’acompte sont mis à jour avant la signature.')), additions) : null,
+      offerError ? el('p', {class: 'error', role: 'alert'}, FR ? 'Cette sélection ne peut pas être approuvée. Ajoutez une option ou demandez à l’entreprise de modifier le prix ou l’acompte.' : offerError) : null,
+      t ? totalsBlock(rows) : null,
+      t && d.financing ? [el('p', {class: 'monthly'}, monthly(t.total)), el('p', {class: 'muted'}, '* ' + financingNote(d.financing, FR ? 'fr' : 'en'))] : null,
+      selected?.deposit ? el('p', {}, el('strong', {}, L('Deposit on approval: ', 'Acompte à l’approbation : ') + money(selected.deposit.cents, c.currency, FR))) : null));
   }
 
   const packageCards = d.offers.length > 1 ? el('div', {class: 'card'}, el('h2', {}, L('Choose your option', 'Choisissez votre option')), el('div', {class: 'packages', role: 'radiogroup'},
     d.offers.map(o => {
       const input = el('input', {type: 'radio', name: 'pkg', value: o.id, checked: chosen === o});
+      const price = el('span', {class: 'price'}, money(o.totals.total, c.currency, FR)), monthlyAmount = d.financing ? el('div', {class: 'monthly'}, monthly(o.totals.total)) : null;
+      packageAmounts.set(o.id, {price, monthly: monthlyAmount});
       const card = el('label', {class: 'pkg' + (chosen === o ? ' on' : '')}, input, el('strong', {}, o.package.name), d.recommended === o.id ? el('span', {class: 'tag'}, L('Recommended', 'Recommandée')) : null,
-        el('span', {class: 'price'}, money(o.totals.total, c.currency, FR)), o.package.description ? el('div', {class: 'muted pre'}, o.package.description) : null);
-      input.addEventListener('change', () => { chosen = o; document.querySelectorAll('.pkg').forEach(x => x.classList.toggle('on', x === card)); showOffer(); update(); });
+        price, monthlyAmount, o.package.description ? el('div', {class: 'muted pre'}, o.package.description) : null);
+      input.addEventListener('change', () => { chosen = o; clearSignature(); document.querySelectorAll('.pkg').forEach(x => x.classList.toggle('on', x === card)); showOffer(); update(); });
       return card;
     }))) : null;
 
   const consent = el('input', {type: 'checkbox'}), name = el('input', {type: 'text', autocomplete: 'name', maxlength: '160', placeholder: L('Your full name', 'Votre nom complet')});
-  const pad = signaturePad(), approve = el('button', {disabled: true}, L('Approve and sign', 'Approuver et signer')), error = el('p', {class: 'error', role: 'alert'});
-  function update() { approve.disabled = expired || !chosen || !consent.checked || !name.value.trim() || !pad.valid(); }
+  const pad = signaturePad(), approve = el('button', {disabled: true}, L('Prepare signed approval', 'Préparer l’approbation signée')), error = el('p', {class: 'error', role: 'alert'});
+  function update() { approve.disabled = expired || !chosen || !!offerError || !consent.checked || !name.value.trim() || !pad.valid(); }
   consent.addEventListener('change', update); name.addEventListener('input', update); pad.onchange = update;
   approve.addEventListener('click', async () => {
     error.textContent = '';
     try {
-      const scope = rebuildScope(c, chosen), at = new Date().toISOString();
-      const fragment = approvalFragment({...(FR ? {lang: 'fr'} : {}), id: d.id, ref: d.ref, pkg: chosen.id, name: name.value.trim(), at, h: await sha256Hex(scope), s: packStrokes(pad.strokes)});
+      const offered = chosen, selectedIndexes = [...selections.get(offered.id)], selected = selectedOffer(offered, selectedIndexes), revision = choiceRevision;
+      const scope = rebuildScope(c, selected), at = new Date().toISOString(), signer = name.value.trim(), signature = packStrokes(pad.strokes);
+      const fragment = approvalFragment({...(FR ? {lang: 'fr'} : {}), id: d.id, ref: d.ref, pkg: offered.id, name: signer, at, h: await sha256Hex(scope), s: signature, offerHash: await sha256Hex(offerContract(c, offered, d.financing)), ...(offered.items ? {selections: selectedIndexes} : {})});
+      if (revision !== choiceRevision) throw Error('The selection changed. Review it and sign again.');
       const link = location.origin + location.pathname + fragment;
-      const summary = L('I approve ', 'J’approuve ') + title + ' — ' + (det.job || '') + (chosen.package ? ' (' + chosen.package.name + ')' : '') + L(', total ', ', total de ') + money(chosen.totals.total, c.currency, FR) + '.\n\n' + L('Signed by ', 'Signé par ') + name.value.trim() + L(' on ', ' le ') + new Date(at).toLocaleString(FR ? 'fr-CA' : undefined) + '.\n\n' + L('Open this link to record the approval in QuoteCrafter:', 'Ouvrez ce lien pour enregistrer l’approbation dans QuoteCrafter :') + '\n' + link;
+      const summary = L('I approve ', 'J’approuve ') + title + ' — ' + (det.job || '') + (offered.package ? ' (' + offered.package.name + ')' : '') + L(', total ', ', total de ') + money(selected.totals.total, c.currency, FR) + '.\n\n' + selected.lines.map(line => '• ' + line.description).join('\n') + '\n\n' + L('Signed by ', 'Signé par ') + signer + L(' on ', ' le ') + new Date(at).toLocaleString(FR ? 'fr-CA' : undefined) + '.\n\n' + L('Open this link to review and record the approval in QuoteCrafter:', 'Ouvrez ce lien pour vérifier et enregistrer l’approbation dans QuoteCrafter :') + '\n' + link;
       const subject = L('Approved: ', 'Approuvée : ') + title + (det.job ? ' — ' + det.job : '');
       put(approveArea, el('h2', {}, L('Last step: send your approval', 'Dernière étape : envoyez votre approbation')),
-        el('p', {}, L('Your approval is ready. Nothing has been sent yet. Send it to ', 'Votre approbation est prête. Rien n’a encore été envoyé. Envoyez-la à ') + d.seller.name + L(' so they can record it:', ' pour qu’elle puisse être enregistrée :')),
+        el('p', {}, L('Choose email or text below, then press Send in that app. ', 'Choisissez le courriel ou le texto ci-dessous, puis touchez Envoyer dans cette application. ') + d.seller.name + L(' receives your signed approval and opens its link to record it in QuoteCrafter.', ' reçoit votre approbation signée et ouvre son lien pour l’enregistrer dans QuoteCrafter.')),
         el('div', {class: 'row'},
           el('a', {class: 'btn', href: 'mailto:' + encodeURIComponent(d.seller.email) + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(summary)}, L('Send by email', 'Envoyer par courriel')),
           d.seller.phone ? el('a', {class: 'btn ghost', href: 'sms:' + d.seller.phone.replace(/[^0-9+]/g, '') + '?&body=' + encodeURIComponent(summary)}, L('Send by text', 'Envoyer par texto')) : null,
           el('button', {class: 'ghost', onclick: async e => { try { await navigator.clipboard.writeText(summary); e.target.textContent = L('Copied', 'Copiée'); } catch { e.target.textContent = L('Copy failed', 'Échec de la copie'); } }}, L('Copy approval', 'Copier l’approbation'))),
-        el('p', {class: 'muted'}, L('Keep this page open until you have sent it.', 'Gardez cette page ouverte jusqu’à l’envoi.')));
+        el('p', {class: 'muted'}, L('Keep this page open until you have sent the message. Contact the business if your email or text app does not open.', 'Gardez cette page ouverte jusqu’à l’envoi du message. Communiquez avec l’entreprise si votre application de courriel ou de texto ne s’ouvre pas.')),
+        el('button', {class: 'ghost', onclick: () => { clearSignature(); update(); }}, L('Change choices and sign again', 'Modifier les choix et signer à nouveau')));
+      approvalPrepared = true;
       approveArea.classList.add('ok');
+      approveArea.scrollIntoView({behavior: 'smooth', block: 'start'});
     } catch (e) { error.textContent = L('The approval could not be prepared. Please try again, or reply to the business by email.', 'L’approbation n’a pas pu être préparée. Réessayez ou répondez à l’entreprise par courriel.'); }
   });
 
   add(approveArea, el('h2', {}, d.proposal ? L('Approve this proposal', 'Approuver cette proposition') : L('Approve this estimate', 'Approuver cette soumission')),
+    el('p', {class: 'muted'}, L('Review your choices, sign, then send the prepared approval by email or text. The business records it after receiving your message.', 'Vérifiez vos choix, signez, puis envoyez l’approbation préparée par courriel ou texto. L’entreprise l’enregistre après réception de votre message.')),
     expired ? el('p', {class: 'error'}, L('This ' + (d.proposal ? 'proposal' : 'estimate') + ' expired on ' + day(det.validUntil) + '. Ask ' + d.seller.name + ' for an updated one.', 'Cette ' + (d.proposal ? 'proposition' : 'soumission') + ' a expiré le ' + day(det.validUntil) + '. Demandez-en une nouvelle à ' + d.seller.name + '.')) : null,
     el('label', {class: 'check'}, consent, el('span', {}, c.consent)),
     el('p', {}, el('label', {}, L('Full name', 'Nom complet'), name)),
     el('p', {}, L('Signature', 'Signature')), pad.canvas,
     el('div', {class: 'row'}, approve, el('button', {class: 'ghost', onclick: () => pad.clear()}, L('Clear signature', 'Effacer la signature'))), error);
+  approvalForm = [...approveArea.childNodes];
 
   put(app, 
     el('div', {class: 'card'}, el('p', {class: 'kicker'}, title), el('h1', {}, det.job || title),
